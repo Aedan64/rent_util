@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Receipt Splitter</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #17211a; background: #f3f6ee; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(100% - 36px, 640px); margin: clamp(32px, 9vh, 100px) auto; }
+    h1 { font-size: clamp(2.1rem, 6vw, 3.25rem); line-height: 1.07; letter-spacing: -.055em; margin: 0 0 12px; }
+    p { margin: 0; }
+    .intro, .secondary { color: #526156; }
+    .panel { padding: clamp(18px, 5vw, 32px); margin: 25px 0 16px; background: #fff; border: 1px solid #d9e2d6; border-radius: 20px; }
+    .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 20px 0; }
+    label { display: block; font-weight: 650; }
+    input, button, select { font: inherit; }
+    input[type="number"], input[type="text"], select { width: 100%; margin-top: 6px; padding: 10px 12px; border: 1px solid #aebeb1; border-radius: 8px; background: #fff; color: inherit; }
+    .category { margin-top: 18px; }
+    .file { margin-top: 6px; width: 100%; padding: 12px; background: #f7faf4; border: 1px dashed #94aa97; border-radius: 8px; }
+    ::file-selector-button { font: inherit; font-weight: 650; color: #19412b; background: #e8f2e6; border: 0; border-radius: 6px; padding: 6px 10px; margin-right: 9px; }
+    small { display: block; margin-top: 5px; }
+    input[type="checkbox"] { accent-color: #215d3c; width: 17px; height: 17px; margin: 0; }
+    .option { display: flex; align-items: center; gap: 9px; font-size: .92rem; font-weight: 550; }
+    .summary { border-top: 1px solid #e1e8db; margin-top: 19px; padding: 16px 0; font-weight: 700; white-space: pre-line; }
+    .summary:empty { display: none; }
+    button { margin-top: 16px; width: 100%; padding: 12px; color: white; background: #215d3c; border: 0; border-radius: 8px; font-weight: 700; cursor: pointer; }
+    button:disabled { background: #e6ece3; color: #526156; cursor: default; }
+    .status { margin-top: 12px; font-size: .93rem; min-height: 1.4em; }
+    [data-error="true"] { color: #9b2e24; }
+    a { color: #215d3c; font-weight: 650; }
+    :focus-visible { outline: 3px solid #32754f; outline-offset: 3px; }
+    @media (max-width: 420px) { .fields { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Receipt Splitter</h1>
+    <p class="intro">Upload a receipt or payment request, divide the total, and share it in your Discord channel.</p>
+    <form class="panel">
+      <label for="document">Receipt or payment request</label>
+      <input class="file" id="document" type="file" accept=".pdf,.jpg,.jpeg,.png,.heic,.heif,.webp,.tif,.tiff" aria-describedby="formats">
+      <small id="formats" class="secondary">PDF or image · Up to 20 MiB</small>
+      <label class="category">Charge type
+        <select id="category">
+          <option value="other">Other receipt</option>
+          <option value="frontier">Frontier Internet</option>
+          <option value="lakeland">Lakeland Electric Utilities</option>
+          <option value="rent">Rent</option>
+        </select>
+      </label>
+      <div class="fields">
+        <label>Total (USD)
+          <input id="total" type="text" inputmode="decimal" maxlength="18" placeholder="0.00">
+        </label>
+        <label>People splitting the bill
+          <input id="people" type="number" min="2" max="99" value="3" aria-describedby="people-help">
+          <small class="secondary" id="people-help">Include yourself if you share the bill.</small>
+        </label>
+      </div>
+      <label class="option" for="auto">
+        <input id="auto" type="checkbox">
+        Auto-post new uploads when the full amount is clear
+      </label>
+      <p id="split" class="summary" aria-live="polite"></p>
+      <button id="post" type="submit" disabled>Post to Discord</button>
+      <p id="status" class="status secondary" role="status"></p>
+      <a id="discord-link" target="_blank" rel="noopener noreferrer" hidden>View post in Discord</a>
+    </form>
+  </main>
+  <script>
+    const configured = __DISCORD_CONFIGURED__;
+    const fileInput = document.querySelector('#document');
+    const total = document.querySelector('#total');
+    const category = document.querySelector('#category');
+    const people = document.querySelector('#people');
+    const auto = document.querySelector('#auto');
+    const split = document.querySelector('#split');
+    const post = document.querySelector('#post');
+    const status = document.querySelector('#status');
+    const link = document.querySelector('#discord-link');
+    const formatter = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+    let scanning = false;
+    let posting = false;
+    let posted = false;
+    let postId;
+
+    auto.checked = false;
+    auto.disabled = !configured;
+    try {
+      people.value = localStorage.getItem('receipt-splitter-people') ?? people.value;
+    } catch {}
+
+    function setStatus(message, error = false) {
+      status.textContent = message;
+      status.dataset.error = String(error);
+    }
+
+    function amountInCents() {
+      const value = total.value.trim();
+      if (!/^(?:USD\s*|\$\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{2})?$/i.test(value)) return 0;
+      const amount = value.replace(/USD|[$,\s]/gi, '');
+      const [dollars, fraction = '00'] = amount.split('.');
+      const cents = Number(dollars) * 100 + Number(fraction);
+      return cents <= 99_999_999_999 ? cents : 0;
+    }
+
+    function update() {
+      const count = people.valueAsNumber;
+      const cents = amountInCents();
+      const valid = cents > 0 && Number.isInteger(count) && count >= 2 && count <= 99;
+      post.disabled = !valid || !fileInput.files.length || !configured || scanning || posting || posted;
+      post.textContent = posted ? 'Posted to Discord' : posting ? 'Posting…' : 'Post to Discord';
+      fileInput.disabled = posting;
+      total.disabled = scanning || posting || posted;
+      category.disabled = scanning || posting || posted;
+      people.disabled = posting;
+      if (!valid) {
+        split.textContent = '';
+        return false;
+      }
+      const share = Math.ceil(cents / count);
+      split.textContent = `${formatter.format(share / 100)} per person`;
+      return true;
+    }
+
+    async function request(endpoint, file, fields = {}) {
+      const query = new URLSearchParams({ filename: file.name, ...fields });
+      const response = await fetch(`/${endpoint}?${query}`, {
+        method: 'POST', headers: { 'X-Receipt-Splitter': '1' }, body: file
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'The local request failed.');
+      return result;
+    }
+
+    async function publish() {
+      if (!update() || post.disabled) return;
+      posting = true;
+      update();
+      setStatus('Sending the split and original file to Discord…');
+      try {
+        const result = await request('post', fileInput.files[0], {
+          total: total.value.trim(), people: people.valueAsNumber, category: category.value, post_id: postId
+        });
+        posted = true;
+        if (result.link) {
+          link.href = result.link;
+          link.hidden = false;
+        }
+        setStatus('Posted the split and attached the receipt.');
+      } catch (error) {
+        setStatus(error.message, true);
+      } finally {
+        posting = false;
+        update();
+      }
+    }
+
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files[0];
+      posted = false;
+      scanning = Boolean(file);
+      postId = crypto.randomUUID();
+      total.value = '';
+      category.value = 'other';
+      link.hidden = true;
+      update();
+      if (!file) {
+        setStatus('');
+        return;
+      }
+      const scanId = postId;
+      const expectedPeople = people.value;
+      let shouldPost = false;
+      setStatus('Reading the receipt…');
+      try {
+        const result = await request('scan', file);
+        if (scanId !== postId) return;
+        total.value = result.total;
+        category.value = result.category;
+        shouldPost = configured && auto.checked && result.confident && people.value === expectedPeople;
+        setStatus(result.detail + (configured ? '' : ' Preview mode. Discord posting is disabled.'));
+      } catch (error) {
+        if (scanId !== postId) return;
+        setStatus(error.message, true);
+      } finally {
+        if (scanId === postId) {
+          scanning = false;
+          update();
+        }
+      }
+      if (shouldPost) await publish();
+    });
+
+    people.addEventListener('input', () => {
+      if (people.validity.valid && people.value) {
+        try { localStorage.setItem('receipt-splitter-people', people.value); } catch {}
+      }
+      update();
+    });
+    total.addEventListener('input', update);
+    document.querySelector('form').addEventListener('submit', event => {
+      event.preventDefault();
+      publish();
+    });
+    if (!configured) setStatus('Preview mode. Restart the script with a Discord webhook to enable posting.');
+    update();
+  </script>
+</body>
+</html>
